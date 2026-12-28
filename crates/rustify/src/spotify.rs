@@ -351,14 +351,29 @@ impl Desk {
     }
     fn lyrics_page(&mut self, ctx: &mut Context, a: Rect, song: &Track, shown: f32) {
         let color = self.cover_color(Some((&song.art, song.color)));
+        let top_bg = color.lerp(Color::black(1.), 0.14);
+        let bottom_bg = color.lerp(Color::black(1.), 0.56);
         region(ctx, "lyrics-page", a, |ui| {
             ui.opacity = shown;
-            ui.painter().fill(a, 8., color);
+            ui.painter().gradient(a, 8., top_bg, bottom_bg, vec2(0., 1.));
             let pad = if a.width() < 700. { 24. } else { 64. };
-            self.verse(ui, a.shrink2(vec2(pad, 16.)), song, self.audio.position_ms, true);
-            if icon(ui, "close-lyrics", sub(a, a.width() - 48., 12., 36., 36.), Icon::Close, tr("Close panel"), false) {
+            // Minimal Mochy-style header: small cover, title, artist, and close button.
+            let header_h = 64.;
+            let header = rect(a.left() + pad, a.top() + 14., (a.width() - pad * 2.).max(100.), header_h);
+            let art = sub(header, 0., 10., 44., 44.);
+            self.cover(ui, art, &song.art, false, Icon::Music);
+            let text_w = (header.width() - 44. - 14. - 48.).max(40.);
+            let title = if song.title.is_empty() { tr("Untitled") } else { item_title(&song.uri, &song.title) };
+            text(ui, sub(header, 58., 11., text_w, 22.), title, 16., Weight::Bold, WHITE);
+            text(ui, sub(header, 58., 34., text_w, 18.), i18n::label(&song.artist_names), 13., Weight::Medium, Color::white(0.62));
+            if icon(ui, "close-lyrics", sub(a, a.width() - 48., 22., 36., 36.), Icon::Close, tr("Close panel"), false) {
                 self.v.pane = Pane::None
             }
+            let body = Rect {
+                min: vec2(a.left() + pad, header.bottom() + 4.),
+                max: vec2(a.right() - pad, a.bottom() - 12.),
+            };
+            self.verse(ui, body, song, self.audio.position_ms, true);
         })
     }
     fn spotify_bar(&mut self, ui: &mut Ui, a: Rect) {

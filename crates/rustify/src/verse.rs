@@ -2,7 +2,7 @@
 use super::*;
 use rust_glass::{
     text::TextLayout,
-    widgets::scroll::{scroll_to, set_scroll_offset},
+    widgets::scroll::{scroll_offset, scroll_to, set_scroll_offset},
 };
 use rustify_core::readings::{self, LineReading};
 use std::rc::Rc;
@@ -61,6 +61,148 @@ impl Stack {
     }
 }
 
+/// How much more each row below the active line lags on auto-scroll, in ms (from Mochy-Music).
+const STAGGER_LAG_PER_ROW_MS: f32 = 55.;
+const STAGGER_MAX_ROWS: usize = 9;
+
+/// Follow-through for auto-scroll: rows below the active line trail behind and
+/// chase their resting place on a critically damped spring, solved exactly so
+/// any frame time stays stable.
+#[derive(Clone, Debug, Default)]
+struct LyricsStagger {
+    lags: Vec<f32>,
+    velocities: Vec<f32>,
+    anchor: usize,
+    last_scroll_y: Option<f32>,
+    last_time: f64,
+}
+impl LyricsStagger {
+    fn resize(&mut self, rows: usize) {
+        if self.lags.len() != rows {
+            self.lags.resize(rows, 0.);
+            self.velocities.resize(rows, 0.);
+        }
+    }
+    fn reset(&mut self) {
+        self.lags.fill(0.);
+        self.velocities.fill(0.);
+    }
+    fn lag_of(&self, row: usize) -> f32 {
+        self.lags.get(row).copied().unwrap_or(0.)
+    }
+    fn hold_back_below(&mut self, anchor: usize, dy: f32) {
+        self.anchor = anchor;
+        for row in (anchor + 1)..self.lags.len() {
+            self.lags[row] += dy;
+        }
+    }
+    fn step(&mut self, dt: f32) -> bool {
+        let dt = dt.clamp(0., 0.064);
+        let mut moving = false;
+        for row in 0..self.lags.len() {
+            let lag = self.lags[row];
+            let v = self.velocities[row];
+            if lag == 0. && v == 0. {
+                continue;
+            }
+            let k = row.saturating_sub(self.anchor).clamp(1, STAGGER_MAX_ROWS) as f32;
+            let omega = 1000. / (STAGGER_LAG_PER_ROW_MS * k);
+            let e = (-omega * dt).exp();
+            let tmp = (v + omega * lag) * dt;
+            let next_lag = (lag + tmp) * e;
+            let next_v = (v - omega * tmp) * e;
+            if next_lag.abs() < 0.3 && next_v.abs() < 4. {
+                self.lags[row] = 0.;
+                self.velocities[row] = 0.;
+            } else {
+                self.lags[row] = next_lag;
+                self.velocities[row] = next_v;
+                moving = true;
+            }
+        }
+        moving
+    }
+}
+
+/// Returns true when a secondary vocal line reads like a backing vocal / sub-lyric
+/// rather than a separate duet singer (explicit flag or wrapped in parentheses/brackets).
+fn is_sub_lyric(line: &lyrics::LyricLine) -> bool {
+    if line.is_background {
+        return true;
+    }
+    let t = line.words.trim();
+    (t.starts_with('(') && t.ends_with(')')) || (t.starts_with('[') && t.ends_with(']'))
+}
+
+/// True when a line belongs to the second singer in a duet and should sit on the opposite side.
+fn is_duet_voice(line: &lyrics::LyricLine, in_also: bool) -> bool {
+    if is_sub_lyric(line) {
+        return false;
+    }
+    matches!(line.agent.as_deref(), Some("v2")) || in_also
+}
+
+/// Soft radial blur simulation for off-focus lyrics lines (Mochy-Music BlurStageRadii).
+/// `stage`: 0 = sharp, 1 = soft, 2 = deeper blur.
+fn draw_soft_text(
+    ui: &mut Ui,
+    at: Vec2,
+    layout: &Rc<TextLayout>,
+    color: Color,
+    scale: f32,
+    origin: Vec2,
+    stage: u8,
+) {
+    if stage == 0 {
+        ui.painter().text_scaled(at, layout, color, scale, origin);
+        return;
+    }
+    let (radius, offsets, halo_alpha, core_alpha): (f32, &[(f32, f32)], f32, f32) = if stage == 1 {
+        (1.6, &[(1., 0.), (-1., 0.), (0., 1.), (0., -1.)], 0.16, 0.50)
+    } else {
+        (
+            2.8,
+            &[
+                (1., 0.),
+                (-1., 0.),
+                (0., 1.),
+                (0., -1.),
+                (0.7, 0.7),
+                (-0.7, -0.7),
+            ],
+            0.12,
+            0.28,
+        )
+    };
+    let halo = color.fade(halo_alpha);
+    for &(dx, dy) in offsets {
+        ui.painter()
+            .text_scaled(at + vec2(dx * radius, dy * radius), layout, halo, scale, origin);
+    }
+    ui.painter()
+        .text_scaled(at, layout, color.fade(core_alpha), scale, origin);
+}
+
+/// Subtle glow bloom behind the actively sung lyric line (Mochy-Music MochyLyrics glow).
+fn draw_active_glow(
+    ui: &mut Ui,
+    at: Vec2,
+    layout: &Rc<TextLayout>,
+    color: Color,
+    scale: f32,
+    origin: Vec2,
+    strength: f32,
+) {
+    if strength <= 0.02 {
+        return;
+    }
+    let glow = color.fade(0.09 * strength);
+    for &(dx, dy) in &[(1.8, 0.), (-1.8, 0.), (0., 1.8), (0., -1.8)] {
+        ui.painter()
+            .text_scaled(at + vec2(dx, dy), layout, glow, scale, origin);
+    }
+}
+
 /// Three dots that light up one after the other until the singing goes on.
 fn dots(ui: &mut Ui, at: Vec2, size: f32, part: f32, shown: f32, dim: Color, still: bool) {
     let r = size * 0.14;
@@ -106,11 +248,22 @@ impl Desk {
         let chips = [(furigana, tr("Furigana"), &mut self.extra.no_furigana, false), (latin, tr("Romanization"), &mut self.extra.lyric_latin, true)];
         let chips: Vec<_> = chips.into_iter().filter(|c| c.0).map(|c| (c.1, ui.ctx.measure(c.1, 12., Weight::Semibold).x + 20., c.2, c.3)).collect();
         let taken = chips.iter().map(|c| c.1 + 6.).sum::<f32>();
-        let (size, color) = if flat { (13., Color::white(0.7)) } else { (12., MUTED) };
-        let wide = (ui.ctx.measure(provider, size, Weight::Medium).x + 2.).min((a.width() - taken - 12.).max(0.));
-        let mut x = if flat { 6. } else { (a.width() - wide - taken) * 0.5 };
-        text(ui, sub(a, x, 0., wide, a.height()), provider, size, Weight::Medium, color);
-        x = if flat { a.width() - taken } else { x + wide };
+        let (size, label_color, value_color) = if flat {
+            (13., Color::white(0.55), Color::white(0.38))
+        } else {
+            (12., Color::white(0.55), MUTED)
+        };
+        let prefix = if flat { tr("Source") } else { "" };
+        let prefix_w = if prefix.is_empty() { 0. } else { ui.ctx.measure(prefix, size, Weight::Medium).x + 8. };
+        let provider_w = (ui.ctx.measure(provider, size, Weight::Medium).x + 2.).min((a.width() - taken - prefix_w - 12.).max(0.));
+        let total_w = prefix_w + provider_w;
+        let mut x = if flat { 6. } else { (a.width() - total_w - taken) * 0.5 };
+        if !prefix.is_empty() {
+            text(ui, sub(a, x, 0., prefix_w, a.height()), prefix, size, Weight::Medium, label_color);
+            x += prefix_w;
+        }
+        text(ui, sub(a, x, 0., provider_w, a.height()), provider, size, Weight::Medium, value_color);
+        x = if flat { a.width() - taken } else { x + provider_w };
         let mut pressed = false;
         for (label, w, flag, on) in chips {
             if chip(ui, label, sub(a, x + 6., a.height() * 0.5 - 12., w, 24.), label, *flag == on) {
@@ -154,19 +307,18 @@ impl Desk {
         let synced = l.sync_type != "UNSYNCED";
         let playing = self.audio.is_playing();
         let width = a.width().min(1380.);
-        // Left aligned on the color of the cover, and what is sung stays white.
+        // Mochy-style lyrics-only view: left-aligned with top-anchor scroll and cover-tinted hierarchy.
+        let mochy = big;
         let flat = big && css::spotify();
         // Black text needs a cover that is bright enough, and the big player is dark at the bottom.
         let dark = self.v.expanded || self.cover_color(Some((&song.art, song.color))).luma() < 0.36;
-        let size = if flat {
-            (width * 0.034).clamp(24., 48.)
-        } else if big {
-            (width * 0.045).clamp(29., 64.)
+        let size = if mochy {
+            (width * 0.036).clamp(24., 46.)
         } else {
             20.
         } * [0.85, 1., 1.16][self.extra.lyric_size.min(2)];
-        let centered = big && !flat;
-        let wrap = width * if big { 0.83 } else { 0.90 };
+        let centered = false;
+        let wrap = width * if mochy { 0.88 } else { 0.90 };
         let style = TextStyle::new(size).weight(Weight::Bold).wrap(wrap).align(if centered {
             TextAlign::Center
         } else if l.is_rtl {
@@ -174,7 +326,9 @@ impl Desk {
         } else {
             TextAlign::Left
         });
-        let small_style = TextStyle { size: size * 0.72, weight: Weight::Semibold, ..style };
+        let small_style = TextStyle { size: size * 0.70, weight: Weight::Semibold, ..style };
+        let opp_align = if l.is_rtl { TextAlign::Left } else { TextAlign::Right };
+        let duet_style = TextStyle { size: size * 0.90, weight: Weight::Bold, align: opp_align, ..style };
         let b = rect(a.center().x - width * 0.5, a.top(), width, a.height() - 34.);
         let done = ui.in_rect(("verse", &song.uri, big), b, |ui| {
             let now = clock(ui, pos, playing).saturating_add_signed(self.extra.offset as i64);
@@ -189,7 +343,8 @@ impl Desk {
                     Some(i) => {
                         let mut h = Stack::new(ui, &l.lines[i].words, reading(i), show, &style).height;
                         for (j, _) in &r.also {
-                            h += voice_gap + Stack::new(ui, &l.lines[*j].words, reading(*j), show, &small_style).height;
+                            let vstyle = if is_duet_voice(&l.lines[*j], true) { &duet_style } else { &small_style };
+                            h += voice_gap + Stack::new(ui, &l.lines[*j].words, reading(*j), show, vstyle).height;
                         }
                         h
                     }
@@ -206,27 +361,66 @@ impl Desk {
             let active = if synced { laid.partition_point(|r| r.0.from <= now).checked_sub(1) } else { None };
             // Dots take no room before and after their time.
             let height = |n: usize| if laid[n].0.line.is_some() || active == Some(n) { laid[n].1 } else { 0. };
-            let (lead, tail) = if synced { ((b.height() - size - pad).max(0.) * 0.5, (b.height() - laid.last().unwrap().1).max(0.) * 0.5) } else { (0., 0.) };
+            let (lead, tail) = if synced {
+                if mochy {
+                    // Mochy LyricsScreen: active line rests near the top, leaving the previous line just above.
+                    ((b.height() * 0.055).max(72.), b.height() * 0.55)
+                } else {
+                    ((b.height() - size - pad).max(0.) * 0.5, (b.height() - laid.last().unwrap().1).max(0.) * 0.5)
+                }
+            } else {
+                (0., 0.)
+            };
             let manual = ui.make_id("manual");
             if ui.ctx.input.scroll.y != 0. && ui.ctx.input.pointer.is_some_and(|p| b.contains(p)) {
-                ui.ctx.set(manual, ui.ctx.time + 3.)
+                ui.ctx.set(manual, ui.ctx.time + 3.5)
             }
             let resume = ui.ctx.try_get::<f64>(manual).unwrap_or(0.);
             let n = active.unwrap_or(0);
             let last = ui.ctx.try_get::<usize>(id.with("last"));
             let follow = synced && ui.ctx.time >= resume && (last != Some(n) || resume > 0.);
+            let stagger_id = id.with("stagger");
+            let mut stagger = ui.ctx.try_get::<LyricsStagger>(stagger_id).unwrap_or_default();
+            stagger.resize(laid.len());
+            let cur_scroll_y = scroll_offset(ui, "lines").y;
+            let dt = if stagger.last_time > 0. { (ui.ctx.time - stagger.last_time) as f32 } else { 0.016 };
+            stagger.last_time = ui.ctx.time;
+            let stagger_on = synced && !self.extra.reduce && last.is_some();
+            let mut stagger_moving = false;
+            if !stagger_on || ui.ctx.time < resume {
+                stagger.reset();
+            } else {
+                if let Some(prev_y) = stagger.last_scroll_y {
+                    let dy = cur_scroll_y - prev_y;
+                    if dy.abs() > 0.1 {
+                        stagger.hold_back_below(n, dy);
+                    }
+                }
+                stagger_moving = stagger.step(dt);
+            }
+            stagger.last_scroll_y = Some(cur_scroll_y);
             let mode = if self.extra.reduce { LyricMode::Line } else { self.extra.lyric_mode };
             let tint = song.color.map(Color::hex).unwrap_or(accent_color()).lerp(WHITE, 0.80);
             let mut next = laid.get(active.map_or(0, |n| n + 1)).map(|r| r.0.from.saturating_sub(now).max(1));
             let mut wake = |ms: u64| next = Some(next.map_or(ms, |n| n.min(ms)));
-            let fade = (b.height() * 0.22).min(size * 2.7);
-            ScrollArea::new().id("lines").height(b.height()).fade(fade, fade).show(ui, |ui| {
+            if stagger_moving {
+                wake(if self.extra.eco { 33 } else { 8 });
+            }
+            let (top_fade, bottom_fade) = if mochy {
+                ((b.height() * 0.10).min(size * 2.0), b.height() * 0.38)
+            } else {
+                let f = (b.height() * 0.22).min(size * 2.7);
+                (f, f)
+            };
+            ScrollArea::new().id("lines").height(b.height()).fade(top_fade, bottom_fade).show(ui, |ui| {
                 ui.spacing = 0.;
                 ui.space(lead);
                 for (n, (line, full)) in laid.iter().enumerate() {
                     let on = active == Some(n);
                     let lit = ui.ctx.animate_bool(id.with(("focus", n)), on, Tuning::new(0.42, 0.86)).clamp(0., 1.);
+                    let lag = stagger.lag_of(n);
                     let r = row(ui, if line.line.is_some() { *full } else { full * lit });
+                    let r = rect(r.left(), r.top() + lag, r.width(), r.height());
                     if !ui.clip.intersects(&r) {
                         continue;
                     }
@@ -234,13 +428,13 @@ impl Desk {
                     let shade = |sung: bool, h: f32| {
                         if !synced {
                             WHITE
-                        } else if flat {
-                            match (sung, dark) {
-                                (true, _) => Color::white(0.7),
-                                (_, true) => Color::white(0.42),
-                                _ => Color::black(0.62),
-                            }
-                            .lerp(WHITE, h)
+                        } else if mochy {
+                            let base = if sung {
+                                if dark { Color::white(0.38) } else { Color::black(0.45) }
+                            } else {
+                                if dark { Color::white(0.42) } else { Color::black(0.50) }
+                            };
+                            base.lerp(WHITE, h * 0.65)
                         } else {
                             tint.fade((0.43 - distance * 0.78).clamp(0.16, 0.43)).lerp(WHITE, h * 0.24)
                         }
@@ -267,44 +461,87 @@ impl Desk {
                         }
                         continue;
                     };
-                    let voices = std::iter::once((i, &line.words, &style))
-                        .chain(line.also.iter().map(|(j, words)| (*j, words, &small_style)));
+                    let voices = std::iter::once((i, &line.words, false))
+                        .chain(line.also.iter().map(|(j, words)| (*j, words, true)));
                     let mut voice_y = r.top() + pad * 0.5;
-                    for (j, vwords, vstyle) in voices {
-                        let text = &l.lines[j].words;
+                    let hold_sharp = ui.ctx.time < resume;
+                    for (j, vwords, in_also) in voices {
+                        let vline = &l.lines[j];
+                        let is_duet = is_duet_voice(vline, in_also);
+                        let is_sub = !is_duet && is_sub_lyric(vline);
+                        let vstyle = if is_duet {
+                            &duet_style
+                        } else if is_sub {
+                            &small_style
+                        } else {
+                            &style
+                        };
+                        let text = &vline.words;
                         let stack = Stack::new(ui, text, reading(j), show, vstyle);
                         let Stack { main, base, ruby, latin, height } = stack;
                         let vr = rect(r.left(), voice_y, r.width(), height);
                         voice_y += height + voice_gap;
                         let (response, h) = hit(ui, j, vr, text);
                         if response.clicked() && synced {
-                            self.seek_active(l.lines[j].start_ms.saturating_add_signed(-(self.extra.offset as i64)));
+                            self.seek_active(vline.start_ms.saturating_add_signed(-(self.extra.offset as i64)));
                             ui.ctx.set(manual, 0.01f64)
                         }
+                        let row_dist = active.map_or(0, |x| n.abs_diff(x));
+                        let blur_stage = if !synced || !mochy || self.extra.reduce || hold_sharp || on {
+                            0
+                        } else if row_dist <= 1 {
+                            0
+                        } else if row_dist <= 3 {
+                            1
+                        } else {
+                            2
+                        };
                         let distance = ((vr.center().y - b.center().y) / b.height()).abs();
                         let shade = |sung: bool, h: f32| {
                             if !synced {
                                 WHITE
-                            } else if flat {
-                                match (sung, dark) {
-                                    (true, _) => Color::white(0.7),
-                                    (_, true) => Color::white(0.42),
-                                    _ => Color::black(0.62),
-                                }
-                                .lerp(WHITE, h)
+                            } else if mochy {
+                                let base = if sung {
+                                    if dark { Color::white(0.38) } else { Color::black(0.45) }
+                                } else {
+                                    let dist = active.map_or(n, |x| n.saturating_sub(x));
+                                    let a = match dist {
+                                        0 => 1.0,
+                                        1 => 0.56,
+                                        2 => 0.42,
+                                        3 => 0.30,
+                                        _ => 0.20,
+                                    };
+                                    if dark { Color::white(a) } else { Color::black(a) }
+                                };
+                                base.lerp(WHITE, h * 0.65)
                             } else {
                                 tint.fade((0.43 - distance * 0.78).clamp(0.16, 0.43)).lerp(WHITE, h * 0.24)
                             }
                         };
-                        let origin = vec2(origin.x, vr.center().y);
-                        let left = |x: &TextLayout| origin.x - x.size.x * if centered { 0.5 } else if l.is_rtl { 1. } else { 0. };
+                        // Duet second singer sits on the opposite side; lead & sub-lyrics sit on the primary side.
+                        let voice_rtl = if is_duet { !l.is_rtl } else { l.is_rtl };
+                        let origin_x = if centered && !is_duet {
+                            b.center().x
+                        } else if voice_rtl {
+                            b.right() - 8.
+                        } else {
+                            b.left() + 6.
+                        };
+                        let origin = vec2(origin_x, vr.center().y);
+                        let left = |x: &TextLayout| origin.x - x.size.x * if centered && !is_duet { 0.5 } else if voice_rtl { 1. } else { 0. };
                         let at = vec2(left(&main), vr.center().y - height * 0.5);
-                        let scale = 1. + if self.extra.reduce { 0. } else { lit * if flat { 0.07 } else if big { 0.12 } else { 0.065 } };
-                        let dim = shade(active.is_some_and(|x| n < x), h);
-                        let bright = dim.lerp(WHITE, if on { 1. } else { lit.max(if flat { 0. } else { h * 0.5 }) });
+                        let scale = 1. + if self.extra.reduce { 0. } else { lit * if mochy { 0.055 } else { 0.065 } };
+                        let sub_dim = if is_sub { 0.78 } else { 1.0 };
+                        let dim = shade(active.is_some_and(|x| n < x), h).fade(sub_dim);
+                        let bright = dim.lerp(WHITE.fade(sub_dim), if on { 1. } else { lit.max(if flat { 0. } else { h * 0.5 }) });
+                        // Active line soft glow bloom (Mochy-Music).
+                        if on && !self.extra.reduce && mochy {
+                            draw_active_glow(ui, at, &main, WHITE, scale, origin, lit * sub_dim);
+                        }
                         // The last letters settle while the next line begins.
                         if synced && mode != LyricMode::Line && (on || lit > 0.01) {
-                            let mut looks = looks(vwords, text, &main, now, l.is_rtl, mode == LyricMode::Word);
+                            let mut looks = looks(vwords, text, &main, now, voice_rtl, mode == LyricMode::Word);
                             if !on {
                                 for l in &mut looks {
                                     (l.1.lift, l.1.grow) = (l.1.lift * lit, l.1.grow * lit)
@@ -326,13 +563,13 @@ impl Desk {
                                 wake(ms)
                             }
                         } else {
-                            ui.painter().text_scaled(at, &main, bright, scale, origin);
+                            draw_soft_text(ui, at, &main, bright, scale, origin, blur_stage);
                             for (_, _, to, kana) in &ruby {
-                                ui.painter().text_scaled(at + *to, kana, bright, scale, origin)
+                                draw_soft_text(ui, at + *to, kana, bright, scale, origin, blur_stage)
                             }
                         }
                         if let Some(l) = &latin {
-                            ui.painter().text_scaled(vec2(left(l), at.y + base), l, dim.lerp(WHITE, lit).fade(0.72), scale, origin)
+                            draw_soft_text(ui, vec2(left(l), at.y + base), l, dim.lerp(WHITE, lit).fade(0.72 * sub_dim), scale, origin, blur_stage)
                         }
                     }
                 }
@@ -342,9 +579,15 @@ impl Desk {
                 ui.ctx.request_repaint_after(Duration::from_millis(ms.max(if self.extra.eco { 33 } else { 8 })))
             }
             if follow {
-                let y = (lead + (0..n).map(height).sum::<f32>() + (height(n) - b.height()) * 0.5).max(0.);
+                let y = if mochy {
+                    // Anchor active line right below top padding (Mochy LyricsScreen behavior).
+                    (0..n).map(height).sum::<f32>().max(0.)
+                } else {
+                    (lead + (0..n).map(height).sum::<f32>() + (height(n) - b.height()) * 0.5).max(0.)
+                };
                 if last.is_none() {
                     set_scroll_offset(ui, "lines", vec2(0., y));
+                    stagger.last_scroll_y = None;
                     ui.ctx.request_repaint()
                 } else {
                     scroll_to(ui, "lines", vec2(0., y))
@@ -352,14 +595,46 @@ impl Desk {
                 ui.ctx.set(id.with("last"), n);
                 ui.ctx.set(manual, 0f64)
             }
+            ui.ctx.set(stagger_id, stagger);
             true
         });
         if !done {
             center(ui, a, tr("Instrumental"), 22., Weight::Bold, MUTED);
             return;
         }
-        self.verse_foot(ui, rect(b.left(), b.bottom() + 6., width, 26.), l, flat)
+        self.verse_foot(ui, rect(b.left(), b.bottom() + 6., width, 26.), l, mochy || flat)
     }
+}
+
+#[test]
+fn duet_and_sub_lyrics_are_told_apart() {
+    let lead = lyrics::LyricLine { words: "I will follow the river".into(), ..Default::default() };
+    let v2 = lyrics::LyricLine { words: "Follow the river home".into(), agent: Some("v2".into()), ..Default::default() };
+    let bg = lyrics::LyricLine { words: "(Ooh, follow home)".into(), ..Default::default() };
+    let bg_flag = lyrics::LyricLine { words: "echo".into(), is_background: true, ..Default::default() };
+    assert!(!is_duet_voice(&lead, false));
+    assert!(is_duet_voice(&v2, false));
+    assert!(is_duet_voice(&lead, true));
+    assert!(is_sub_lyric(&bg) && !is_duet_voice(&bg, true));
+    assert!(is_sub_lyric(&bg_flag) && !is_duet_voice(&bg_flag, true));
+}
+
+#[test]
+fn stagger_trails_rows_below_and_converges() {
+    let mut s = LyricsStagger::default();
+    s.resize(6);
+    s.hold_back_below(1, 100.);
+    assert_eq!(s.lag_of(0), 0.);
+    assert_eq!(s.lag_of(1), 0.);
+    assert_eq!(s.lag_of(2), 100.);
+    assert_eq!(s.lag_of(5), 100.);
+    assert!(s.step(0.05));
+    // Further rows lag more than closer rows on the same step.
+    assert!(s.lag_of(5) > s.lag_of(2) && s.lag_of(2) > 0.);
+    for _ in 0..120 {
+        s.step(0.016);
+    }
+    assert!(s.lags.iter().all(|&l| l == 0.), "{:?}", s.lags);
 }
 
 #[test]

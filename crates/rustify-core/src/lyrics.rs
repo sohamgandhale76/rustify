@@ -21,6 +21,10 @@ pub struct LyricLine {
     pub end_ms: Option<u64>,
     pub words: String,
     pub syllables: Vec<Syllable>,
+    /// Optional singer identifier (e.g. "v1", "v2") for duet opposite-side layout.
+    pub agent: Option<String>,
+    /// True when this line is a backing vocal / sub-lyric shown under the lead line.
+    pub is_background: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -97,7 +101,7 @@ fn push_openlyrics_line(lines: &mut Vec<LyricLine>, text: &mut String) {
     }
 }
 
-/// Parse an OpenLyrics 0.6–0.9 XML song into the plain-line lyrics model.
+/// Parse an OpenLyrics 0.6â€“0.9 XML song into the plain-line lyrics model.
 /// Chords and comments are presentation metadata and are intentionally omitted.
 pub fn parse_openlyrics(bytes: &[u8]) -> Option<Lyrics> {
     if bytes.len() > 128 * 1024 || !bytes.windows(5).any(|w| w == b"<song") {
@@ -212,6 +216,8 @@ pub fn parse_lyrics(v: &Value) -> Option<Lyrics> {
                 start_ms,
                 end_ms,
                 syllables: parse_syllables(line, &words, start_ms, end_ms).unwrap_or_default(),
+                agent: line.get("agent").and_then(|x| x.as_str()).map(String::from),
+                is_background: line.get("isBackground").and_then(|x| x.as_bool()).unwrap_or(false),
                 words,
             });
         }
@@ -408,7 +414,7 @@ fn parse_lyricsfile(file: &str) -> Option<Vec<LyricLine>> {
         .into_iter()
         .map(|(line, words)| {
             let text = line.words.trim();
-            LyricLine { start_ms: line.start_ms, end_ms: line.end_ms.filter(|t| *t > line.start_ms), syllables: cues(text, &words).unwrap_or_default(), words: text.to_owned() }
+            LyricLine { start_ms: line.start_ms, end_ms: line.end_ms.filter(|t| *t > line.start_ms), syllables: cues(text, &words).unwrap_or_default(), words: text.to_owned(), ..Default::default() }
         })
         .collect();
     (!lines.is_empty() && lines.is_sorted_by_key(|l| l.start_ms)).then_some(lines)
@@ -437,9 +443,27 @@ fn lrclib_duration_ms(v: &Value) -> Option<u64> {
     (seconds > 0.).then(|| (seconds * 1000.).round() as u64)
 }
 
+/// Extra quality signals inspired by Mochy-Music's `featureScore`:
+/// overlapping/duet vocals (4), explicit line end times (1).
+fn feature_score(l: &Lyrics) -> u8 {
+    let has_duet = l.lines.windows(2).any(|w| {
+        let (a, b) = (&w[0], &w[1]);
+        b.start_ms == a.start_ms
+            || a.end_ms.is_some_and(|end| end > b.start_ms && end - b.start_ms >= 120)
+    });
+    let ends = l.lines.iter().filter(|line| line.end_ms.is_some()).count();
+    let has_ends = !l.lines.is_empty() && ends * 2 > l.lines.len();
+    (if has_duet { 4 } else { 0 }) + (if has_ends { 1 } else { 0 })
+}
+
+fn is_better_lyrics(candidate: &Lyrics, current: &Lyrics) -> bool {
+    let (cp, bp) = (precision(candidate), precision(current));
+    cp > bp || (cp == bp && feature_score(candidate) > feature_score(current))
+}
+
 /// The closest timed record among search results, if it fits the track's length.
 fn best_lrclib_search(found: &[Value], duration_ms: u64) -> Option<Lyrics> {
-    let mut best: Option<(u8, u64, Lyrics)> = None;
+    let mut best: Option<(u8, u8, u64, Lyrics)> = None;
     for v in found {
         if v["instrumental"] == true {
             continue;
@@ -458,14 +482,17 @@ fn best_lrclib_search(found: &[Value], duration_ms: u64) -> Option<Lyrics> {
         if precision < 2 {
             continue;
         }
-        let better = best
-            .as_ref()
-            .is_none_or(|(p, o, _)| precision > *p || (precision == *p && off < *o));
+        let features = feature_score(&l);
+        let better = best.as_ref().is_none_or(|(p, f, o, _)| {
+            precision > *p
+                || (precision == *p && features > *f)
+                || (precision == *p && features == *f && off < *o)
+        });
         if better {
-            best = Some((precision, off, l));
+            best = Some((precision, features, off, l));
         }
     }
-    best.map(|(_, _, l)| l)
+    best.map(|(_, _, _, l)| l)
 }
 
 async fn load_lrclib(api: &ApiClient, track_uri: &str) -> Option<Lyrics> {
@@ -525,7 +552,7 @@ pub async fn load_lyrics(api: &ApiClient, track_uri: &str) -> Result<Lyrics, Spo
         None => tokio::time::timeout(LRCLIB_WAIT[spotify.is_err() as usize], lrclib).await.ok().flatten(),
     };
     match (spotify, lrclib) {
-        (Ok(a), Some(b)) => Ok(if precision(&b) > precision(&a) { b } else { a }),
+        (Ok(a), Some(b)) => Ok(if is_better_lyrics(&b, &a) { b } else { a }),
         (Err(_), Some(b)) => Ok(b),
         (spotify, None) => spotify,
     }
@@ -593,12 +620,12 @@ mod tests {
             {"startTimeMs":"1000", "numChars":2},
             {"startTimeMs":1300, "numChars":"2", "endTimeMs":1700}
         ]});
-        let parts = parse_syllables(&line, "тест", 1000, None).unwrap();
-        assert_eq!(parts[1].start, "те".len());
+        let parts = parse_syllables(&line, "Ñ‚ÐµÑÑ‚", 1000, None).unwrap();
+        assert_eq!(parts[1].start, "Ñ‚Ðµ".len());
         assert_eq!(parts[1].end_ms, Some(1700));
-        assert!(parse_syllables(&line, "тесто", 1000, None).is_none());
+        assert!(parse_syllables(&line, "Ñ‚ÐµÑÑ‚Ð¾", 1000, None).is_none());
         line["syllables"][1]["startTimeMs"] = json!(999);
-        assert!(parse_syllables(&line, "тест", 1000, None).is_none());
+        assert!(parse_syllables(&line, "Ñ‚ÐµÑÑ‚", 1000, None).is_none());
     }
 
     fn lyricsfile(lines: &str) -> Value {
@@ -608,13 +635,13 @@ mod tests {
     #[test]
     fn word_timings_are_read_from_both_styles_of_quotes() {
         let single = "- text: Say \"don't\" uh-uh\n  start_ms: 1000\n  end_ms: 3000\n  words:\n  - text: 'Say '\n    start_ms: 1000\n  - text: '\"don''t\" '\n    start_ms: 1400\n  - text: uh-\n    start_ms: 1900\n  - text: uh\n    start_ms: 2200\n";
-        let double = "  - text: \"Тёмная ночь \"\n    start_ms: 4000\n    words:\n      - text: \"Тёмная \"\n        start_ms: 4000\n        end_ms: 4300\n      - text: \"ночь \"\n        start_ms: 4400\n    end_ms: 5000\n";
+        let double = "  - text: \"Ð¢Ñ‘Ð¼Ð½Ð°Ñ Ð½Ð¾Ñ‡ÑŒ \"\n    start_ms: 4000\n    words:\n      - text: \"Ð¢Ñ‘Ð¼Ð½Ð°Ñ \"\n        start_ms: 4000\n        end_ms: 4300\n      - text: \"Ð½Ð¾Ñ‡ÑŒ \"\n        start_ms: 4400\n    end_ms: 5000\n";
         let l = parse_lrclib(&lyricsfile(single)).unwrap();
         assert_eq!(l.lines[0].words, "Say \"don't\" uh-uh");
         assert_eq!(l.lines[0].syllables.iter().map(|s| (s.start, s.start_ms)).collect::<Vec<_>>(), [(0, 1000), (4, 1400), (12, 1900), (15, 2200)]);
         let l = parse_lrclib(&lyricsfile(double)).unwrap();
-        assert_eq!((l.lines.len(), l.lines[0].words.as_str(), l.lines[0].end_ms), (1, "Тёмная ночь", Some(5000)));
-        assert_eq!((l.lines[0].syllables[1].start, l.lines[0].syllables[0].end_ms), ("Тёмная ".len(), Some(4300)));
+        assert_eq!((l.lines.len(), l.lines[0].words.as_str(), l.lines[0].end_ms), (1, "Ð¢Ñ‘Ð¼Ð½Ð°Ñ Ð½Ð¾Ñ‡ÑŒ", Some(5000)));
+        assert_eq!((l.lines[0].syllables[1].start, l.lines[0].syllables[0].end_ms), ("Ð¢Ñ‘Ð¼Ð½Ð°Ñ ".len(), Some(4300)));
         assert_eq!(precision(&l), 3);
     }
 
@@ -642,9 +669,9 @@ mod tests {
 
     #[test]
     fn word_tags_of_an_lrc_become_word_timings() {
-        let l = parse_lrc(true, "[00:01.00] <00:01.00> Тёмная <00:01.40> ночь <00:02.10>\n[00:03.00]Hel<00:03.30>lo <00:03.60>you".as_bytes()).unwrap();
-        assert_eq!((l.lines[0].words.as_str(), l.lines[1].words.as_str()), ("Тёмная ночь", "Hello you"));
-        assert_eq!(starts(&l.lines[0]), [(0, 1000, None), ("Тёмная ".len(), 1400, Some(2100))]);
+        let l = parse_lrc(true, "[00:01.00] <00:01.00> Ð¢Ñ‘Ð¼Ð½Ð°Ñ <00:01.40> Ð½Ð¾Ñ‡ÑŒ <00:02.10>\n[00:03.00]Hel<00:03.30>lo <00:03.60>you".as_bytes()).unwrap();
+        assert_eq!((l.lines[0].words.as_str(), l.lines[1].words.as_str()), ("Ð¢Ñ‘Ð¼Ð½Ð°Ñ Ð½Ð¾Ñ‡ÑŒ", "Hello you"));
+        assert_eq!(starts(&l.lines[0]), [(0, 1000, None), ("Ð¢Ñ‘Ð¼Ð½Ð°Ñ ".len(), 1400, Some(2100))]);
         assert_eq!(starts(&l.lines[1]), [(0, 3000, None), (3, 3300, None), (6, 3600, None)]);
         assert_eq!(precision(&l), 3);
     }
@@ -659,7 +686,7 @@ mod tests {
         for text in ["I <3 you", "a < b > c", "<b>bold</b>", "two  spaces"] {
             assert_eq!(parse_lrc(true, format!("[00:01.00]{text}").as_bytes()).unwrap().lines[0].words, text);
         }
-        let long = format!("[00:01.00]<00:01.00>{} <00:02.00>end", "я".repeat(600));
+        let long = format!("[00:01.00]<00:01.00>{} <00:02.00>end", "Ñ".repeat(600));
         let l = parse_lrc(true, long.as_bytes()).unwrap();
         assert_eq!((l.lines[0].words.chars().count(), l.lines[0].syllables.len()), (512, 0));
     }
@@ -711,6 +738,36 @@ mod tests {
         let l = parse_lrclib(&json!({"hasWordSync": false, "lyricsfile": file})).unwrap();
         assert_eq!(l.lines.len(), 2);
         assert_eq!((l.lines[0].start_ms, l.lines[0].end_ms, l.lines[1].start_ms, l.lines[1].end_ms), (1000, Some(3000), 4000, None));
+    }
+
+    #[test]
+    fn feature_score_prefers_duets_and_end_times() {
+        let plain_line = Lyrics {
+            sync_type: "LINE_SYNCED".into(),
+            lines: vec![
+                LyricLine { start_ms: 1000, words: "A".into(), ..Default::default() },
+                LyricLine { start_ms: 3000, words: "B".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let with_ends = Lyrics {
+            sync_type: "LINE_SYNCED".into(),
+            lines: vec![
+                LyricLine { start_ms: 1000, end_ms: Some(2500), words: "A".into(), ..Default::default() },
+                LyricLine { start_ms: 3000, end_ms: Some(4500), words: "B".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let duet = Lyrics {
+            sync_type: "LINE_SYNCED".into(),
+            lines: vec![
+                LyricLine { start_ms: 1000, end_ms: Some(4000), words: "Lead".into(), ..Default::default() },
+                LyricLine { start_ms: 2500, end_ms: Some(4500), words: "Backing".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(is_better_lyrics(&with_ends, &plain_line));
+        assert!(is_better_lyrics(&duet, &with_ends));
     }
 
     #[test]
